@@ -1,0 +1,33 @@
+{
+  "name": "pulsepay-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start:api": "node dist/api/main.js",
+    "start:worker": "node dist/worker/main.js",
+    "start:mock": "node dist/mock-receiver/main.js",
+    "migrate": "node dist/migrate.js",
+    "verify": "node dist/verify/main.js"
+  },
+  "dependencies": {
+    "@fastify/cors": "10.0.2",
+    "@fastify/multipart": "9.0.3",
+    "drizzle-orm": "0.38.3",
+    "fastify": "5.2.1",
+    "ioredis": "5.4.2",
+    "pg": "8.13.1",
+    "pino": "9.6.0",
+    "undici": "7.2.0",
+    "zod": "3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.5",
+    "@types/pg": "8.11.10",
+    "typescript": "5.7.3",
+    "vitest": "2.1.8"
+  }
+}

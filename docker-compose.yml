@@ -1,0 +1,119 @@
+# PulsePay — `docker compose up --build`
+# Dashboard: http://localhost:8080   API: http://localhost:8080/api  (only one host port, to avoid clashes)
+#
+# Resource limits follow the assignment: API & worker containers 256MB / 0.5 CPU each,
+# Postgres 512MB with max_connections=25, Redis 128MB.
+# Connection budget (25): api 6 + worker 5 + dispatcher 5 + mock-receiver 2 + migrate 1 (exits) = 19.
+
+x-app: &app
+  build: ./backend
+  restart: unless-stopped
+  environment: &app-env
+    DATABASE_URL: postgres://pulsepay:pulsepay@postgres:5432/pulsepay
+    REDIS_URL: redis://redis:6379
+    UPLOAD_DIR: /data/uploads
+    ADMIN_API_KEY: admin_demo_key
+    LOG_LEVEL: info
+  deploy:
+    resources:
+      limits: { cpus: "0.5", memory: 256M }
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    redis: { condition: service_healthy }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pulsepay
+      POSTGRES_PASSWORD: pulsepay
+      POSTGRES_DB: pulsepay
+    command: >
+      postgres -c max_connections=25 -c shared_buffers=128MB -c work_mem=4MB
+      -c maintenance_work_mem=32MB -c effective_cache_size=320MB -c max_wal_size=1GB
+    volumes: [pgdata:/var/lib/postgresql/data]
+    deploy:
+      resources:
+        limits: { memory: 512M }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulsepay -d pulsepay"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    # Only keys with a TTL (caches) may be evicted; config keys (mock modes) are never dropped.
+    command: redis-server --maxmemory 100mb --maxmemory-policy volatile-lru --save "" --appendonly no
+    deploy:
+      resources:
+        limits: { memory: 128M }
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: ./backend
+    command: ["node", "dist/migrate.js"]
+    environment:
+      DATABASE_URL: postgres://pulsepay:pulsepay@postgres:5432/pulsepay
+      SERVICE_NAME: migrate
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *app
+    command: ["node", "dist/api/main.js"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: api
+      PORT: "3000"
+      DB_POOL_SIZE: "6"
+      SELF_URL: http://localhost:3000
+    volumes: [uploads:/data/uploads]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker/main.js"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: worker
+      ROLE: batches
+      WORKER_ID: worker-1   # stable id: after a crash/restart it reclaims its own lease immediately
+      DB_POOL_SIZE: "5"
+    volumes: [uploads:/data/uploads]
+
+  dispatcher:
+    <<: *app
+    command: ["node", "dist/worker/main.js"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: dispatcher
+      ROLE: webhooks
+      DB_POOL_SIZE: "5"
+
+  mock-receiver:
+    <<: *app
+    command: ["node", "dist/mock-receiver/main.js"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: mock-receiver
+      PORT: "4000"
+      DB_POOL_SIZE: "2"
+
+  web:
+    build: ./frontend
+    restart: unless-stopped
+    ports: ["${WEB_PORT:-8080}:80"]
+    depends_on: [api]
+
+volumes:
+  pgdata:
+  uploads:

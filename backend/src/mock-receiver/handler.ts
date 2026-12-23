@@ -1,0 +1,73 @@
+import type { FastifyInstance } from 'fastify';
+import { eq } from 'drizzle-orm';
+import { db } from '../db';
+import { tenants } from '../schema';
+import { redis } from '../redis';
+import { verifySignature } from '../lib/signature';
+import { getMockMode, statsKey } from '../domain/webhooks';
+
+/**
+ * Built-in mock tenant endpoint: POST /mock-webhook/:tenantId
+ * Mode per tenant (Redis): ok -> 200, error -> 500, delay -> wait 10s then 200.
+ * Behaves like a well-written consumer: verifies the HMAC signature, de-dupes by event id,
+ * and ignores events whose state_version is older than what it already applied.
+ */
+const secrets = new Map<string, { secret: string; at: number }>();
+const modes = new Map<string, { mode: string; at: number }>();
+const applied = new Map<string, number>(); // payout_id -> highest state_version applied (bounded)
+const MAX_APPLIED = 200_000;
+
+async function secretFor(tenantId: string) {
+  const c = secrets.get(tenantId);
+  if (c && Date.now() - c.at < 30_000) return c.secret;
+  const [t] = await db.select({ secret: tenants.webhookSecret }).from(tenants).where(eq(tenants.id, tenantId));
+  const secret = t?.secret ?? null;
+  if (secret) secrets.set(tenantId, { secret, at: Date.now() });
+  return secret;
+}
+
+async function modeFor(tenantId: string) {
+  const c = modes.get(tenantId);
+  if (c && Date.now() - c.at < 500) return c.mode;
+  const mode = await getMockMode(tenantId);
+  modes.set(tenantId, { mode, at: Date.now() });
+  return mode;
+}
+
+export function registerMockReceiver(app: FastifyInstance) {
+  app.register(async (scope) => {
+    // Keep the raw body: signatures are computed over exact bytes.
+    scope.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => done(null, body));
+
+    scope.post<{ Params: { tenantId: string } }>('/mock-webhook/:tenantId', async (req, reply) => {
+      const { tenantId } = req.params;
+      const stats = statsKey(tenantId);
+      const body = req.body as string;
+      const secret = await secretFor(tenantId);
+      if (!secret || !verifySignature(secret, body, req.headers['x-pulsepay-signature'] as string)) {
+        redis.hincrby(stats, 'invalid_signature', 1);
+        return reply.code(401).send({ error: 'invalid signature' });
+      }
+      const mode = await modeFor(tenantId);
+      if (mode === 'error') {
+        redis.hincrby(stats, 'responded_500', 1);
+        return reply.code(500).send({ error: 'mock failure' });
+      }
+      if (mode === 'delay') await new Promise((r) => setTimeout(r, 10_000));
+
+      const evt = JSON.parse(body);
+      const key = String(evt.data?.payout_id);
+      const version = Number(evt.data?.state_version);
+      const seen = applied.get(key) ?? 0;
+      if (version < seen) {
+        redis.hincrby(stats, 'stale_ignored', 1);
+      } else {
+        if (applied.size >= MAX_APPLIED) applied.delete(applied.keys().next().value!);
+        applied.set(key, version);
+        redis.hincrby(stats, 'applied', 1);
+      }
+      redis.hincrby(stats, 'responded_200', 1);
+      return reply.code(200).send({ received: true });
+    });
+  });
+}
