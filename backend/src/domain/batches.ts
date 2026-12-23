@@ -8,6 +8,7 @@ import { db } from '../db';
 import { payoutBatchChunks, payoutBatchErrors, payoutBatches, tenants } from '../schema';
 import { config } from '../config';
 import { withIdempotency } from '../lib/idempotency';
+import { csvEscape } from '../lib/csv';
 import { batchView } from './payouts';
 
 /** Stream an upload to the shared volume (constant memory) while hashing it. */
@@ -63,13 +64,12 @@ export async function getBatchForTenant(tenantId: string, batchId: string) {
 export async function* errorReportCsv(batchId: string): AsyncGenerator<string> {
   yield 'line_no,kind,reason,raw_row\n';
   let after = 0;
-  const esc = (s: string) => (/[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
   const e = payoutBatchErrors;
   while (true) {
     const rows = await db.select({ id: e.id, lineNo: e.lineNo, kind: e.kind, reason: e.reason, raw: e.raw }).from(e)
       .where(and(eq(e.batchId, batchId), gt(e.id, after))).orderBy(asc(e.id)).limit(5000);
     if (!rows.length) return;
-    yield rows.map((r) => `${r.lineNo},${r.kind},${esc(r.reason)},${esc(r.raw)}`).join('\n') + '\n';
+    yield rows.map((r) => `${r.lineNo},${r.kind},${csvEscape(r.reason)},${csvEscape(r.raw)}`).join('\n') + '\n';
     after = rows[rows.length - 1].id;
   }
 }

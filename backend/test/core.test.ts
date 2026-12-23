@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseCsvLine, validateHeader, validateRow, isValid } from '../src/lib/csv';
+import { parseCsvLine, validateHeader, validateRow, isValid, csvEscape } from '../src/lib/csv';
 import { platformFee } from '../src/lib/money';
 import { signPayload, verifySignature } from '../src/lib/signature';
 import { canonicalJson } from '../src/lib/hash';
@@ -79,5 +79,19 @@ describe('canonicalJson / cursor', () => {
   it('round-trips cursors and rejects garbage', () => {
     expect(decodeCursor(encodeCursor({ before: 10, asOf: 99 }))).toEqual({ before: 10, asOf: 99 });
     expect(() => decodeCursor('nope')).toThrow();
+  });
+});
+
+describe('csvEscape', () => {
+  it('neutralises spreadsheet formulas', () => {
+    expect(csvEscape('=HYPERLINK("http://x")')).toBe(`"'=HYPERLINK(""http://x"")"`);
+    expect(csvEscape('+1')).toBe("'+1");
+    expect(csvEscape('-5,acct_x')).toBe(`"'-5,acct_x"`);
+    expect(csvEscape('@SUM(A1)')).toBe("'@SUM(A1)");
+  });
+  it('leaves normal values and numbers alone', () => {
+    expect(csvEscape('ref-1,acct_a,100')).toBe('"ref-1,acct_a,100"');
+    expect(csvEscape(-5)).toBe('-5');
+    expect(csvEscape('plain')).toBe('plain');
   });
 });

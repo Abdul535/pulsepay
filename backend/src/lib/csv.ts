@@ -90,8 +90,12 @@ export function isValid(r: ValidRow | InvalidRow): r is ValidRow {
   return (r as ValidRow).externalRef !== undefined;
 }
 
-/** Escape a value for CSV output (error report). */
+/**
+ * Escape a value for CSV output (error report). Cells starting with = + - @ tab or CR are
+ * prefixed with ' so spreadsheets show them as text instead of running them as formulas.
+ */
 export function csvEscape(v: string | number): string {
-  const s = String(v);
+  if (typeof v === 'number') return String(v);
+  const s = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }

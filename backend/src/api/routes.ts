@@ -52,7 +52,10 @@ export function registerRoutes(app: FastifyInstance) {
     return { data: await Promise.all(rows.map(async (r) => ({ ...r, mock_mode: await getMockMode(r.id) }))) };
   });
 
-  app.get('/system/balance', async () => systemBalance());
+  app.get('/system/balance', async (req) => {
+    requireAdmin(req); // platform-wide total: operators only, never a tenant
+    return systemBalance();
+  });
 
   // ---------- payout batches ----------
   app.post<TP>('/tenants/:id/payout-batches', async (req, reply) => {

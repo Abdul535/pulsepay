@@ -28,6 +28,9 @@ import { ESCROW_ACCOUNT_ID, platformFee } from '../lib/money';
 
 export class InvalidFileError extends Error {}
 
+/** A valid row is < 200 bytes; anything far longer is junk that would bloat a chunk in worker memory. */
+export const MAX_LINE_BYTES = 4096;
+
 export type ChunkPlan = { totalChunks: number };
 export type Batch = typeof payoutBatches.$inferSelect;
 
@@ -53,12 +56,17 @@ export async function prepareBatch(batchId: string, chunkRows: number): Promise<
     let chunkStart = -1;
     let chunkFirstLine = 2;
     let linesInChunk = 0;
+    let lineStart = 0;
+    const tooLong = (n: number) =>
+      new InvalidFileError(`line ${n} is longer than ${MAX_LINE_BYTES} bytes; the file is not a payout CSV`);
     while (true) {
       const { bytesRead } = await fd.read(buf, 0, buf.length, pos);
       if (bytesRead === 0) break;
       for (let i = 0; i < bytesRead; i++) {
         if (buf[i] !== 0x0a) continue;
         const abs = pos + i;
+        if (abs - lineStart > MAX_LINE_BYTES) throw tooLong(lineNo);
+        lineStart = abs + 1;
         if (headerEnd === -1) {
           headerEnd = abs + 1;
           headerText = (await readRange(batch.filePath, 0, abs)).toString('utf8');
@@ -75,6 +83,7 @@ export async function prepareBatch(batchId: string, chunkRows: number): Promise<
         lineNo++;
       }
       pos += bytesRead;
+      if (pos - lineStart > MAX_LINE_BYTES) throw tooLong(lineNo); // newline-free run
     }
     if (headerEnd === -1) {
       headerText = (await readRange(batch.filePath, 0, pos)).toString('utf8');
@@ -254,7 +263,7 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
     const sourceIds = [...new Set(todo.map((p) => p.source))];
     const lockIds = [...new Set([...sourceIds, ...recipientIds, ESCROW_ACCOUNT_ID])];
     // Global lock order = account id. Same rule as transfers -> no deadlocks.
-    const accts = await tx.select({ id: accounts.id, balance: accounts.balanceCents, frozen: accounts.frozen, kind: accounts.kind })
+    const accts = await tx.select({ id: accounts.id, tenantId: accounts.tenantId, balance: accounts.balanceCents, frozen: accounts.frozen, kind: accounts.kind })
       .from(accounts).where(inArray(accounts.id, lockIds)).orderBy(asc(accounts.id)).for('update');
     const acct = new Map(accts.map((a) => [a.id, a]));
     const available = new Map(sourceIds.map((id) => [id, acct.get(id)!.balance]));
@@ -270,6 +279,9 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
       let reason: string | null = null;
       if (!r || r.kind !== 'wallet') reason = 'recipient_invalid';
       else if (r.frozen) reason = 'recipient_account_frozen';
+      // Tenant isolation: a batch may only credit wallets owned by its own tenant. Without this,
+      // tenant A could pay into (or pre-claim, via auto-provisioning) tenant B's wallet ids.
+      else if (r.tenantId !== batch.tenantId) reason = 'recipient_other_tenant';
       else if (acct.get(p.source)!.frozen) reason = 'source_account_frozen';
       else if (bal < p.amount) reason = 'insufficient_funds';
       if (reason) {

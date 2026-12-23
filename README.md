@@ -42,6 +42,13 @@ Unit tests: `cd backend && npm ci && npm test`.
 
 `acct_r_frozen_1..3` are frozen recipients: payouts to them FAIL, so the failure rate has data.
 
+A batch can only pay wallets its own tenant owns. A payout to another tenant's wallet ends `FAILED` with `recipient_other_tenant`. Unknown recipient ids are auto-created for the uploading tenant.
+
+**Demo shortcuts (not for production):**
+- The dashboard has no login. It ships `admin_demo_key` to the browser and acts as each tenant through `X-Tenant-Id`. A real deployment would use operator login with a server-side session.
+- Error-report downloads accept `?api_key=` in the URL so the browser can follow a plain link, which means the key can show up in access logs. In production, use a short-lived signed URL instead.
+- The mock webhook receiver is served from the public API, without auth, so you can watch it work. It would not be deployed in production.
+
 ## API
 
 | Method & path | |

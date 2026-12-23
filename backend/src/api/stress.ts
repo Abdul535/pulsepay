@@ -127,7 +127,7 @@ export function registerStress(app: FastifyInstance) {
     for (const tenant of [slow, healthy]) {
       const now = new Date().toISOString();
       let csv = 'external_ref,recipient_account_id,amount_cents,updated_at\n';
-      for (let i = 0; i < count; i++) csv += `burst-${stamp}-${i},acct_r_burst_${i % 10},${1000 + i},${now}\n`;
+      for (let i = 0; i < count; i++) csv += `burst-${stamp}-${i},acct_r_burst_${tenant}_${i % 10},${1000 + i},${now}\n`;
       const upload = await saveUpload(Readable.from([csv]));
       const res = await createBatch(tenant, `stress-${stamp}-${tenant}`, upload);
       batches.push({ tenant, batch_id: (res.body as any).id });
