@@ -28,6 +28,9 @@ import { ESCROW_ACCOUNT_ID, platformFee } from '../lib/money';
 
 export class InvalidFileError extends Error {}
 
+/** Internal id of a tenant's auto-provisioned wallet for a CSV recipient id. */
+export const scopedWalletId = (tenantId: string, recipientRef: string) => `${tenantId}:${recipientRef}`;
+
 /** A valid row is < 200 bytes; anything far longer is junk that would bloat a chunk in worker memory. */
 export const MAX_LINE_BYTES = 4096;
 
@@ -258,8 +261,20 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
 
     // Recipients are wallets inside PulsePay; auto-provision unknown ones so money stays in-system
     // and the Total System Balance invariant holds.
-    const recipientIds = [...new Set(todo.map((p) => p.recipient))];
-    await tx.insert(accounts).values(recipientIds.map((id) => ({ id, tenantId: batch.tenantId }))).onConflictDoNothing();
+    // Tenant isolation: a recipient id from a CSV resolves *inside the uploading tenant only*:
+    //   - the exact id, if this tenant already owns a wallet with that id (seeded/registered wallets);
+    //   - otherwise the tenant-scoped wallet "<tenant>:<id>" (auto-provisioned on first use).
+    // ':' is not allowed in CSV account ids, so tenants can never collide or pre-claim each
+    // other's ids, and the outcome never depends on (or reveals) what other tenants own.
+    const refs = [...new Set(todo.map((p) => p.recipient))];
+    const owned = new Set((await tx.select({ id: accounts.id }).from(accounts)
+      .where(and(inArray(accounts.id, refs), eq(accounts.tenantId, batch.tenantId)))).map((a) => a.id));
+    const resolve = new Map(refs.map((r) => [r, owned.has(r) ? r : scopedWalletId(batch.tenantId, r)]));
+    const provision = [...resolve.values()].filter((id) => !owned.has(id));
+    if (provision.length) {
+      await tx.insert(accounts).values(provision.map((id) => ({ id, tenantId: batch.tenantId }))).onConflictDoNothing();
+    }
+    const recipientIds = [...resolve.values()];
     const sourceIds = [...new Set(todo.map((p) => p.source))];
     const lockIds = [...new Set([...sourceIds, ...recipientIds, ESCROW_ACCOUNT_ID])];
     // Global lock order = account id. Same rule as transfers -> no deadlocks.
@@ -274,14 +289,14 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
     const ledger: { type: string; ref: string; account: string; amount: number }[] = [];
 
     for (const p of todo) {
-      const r = acct.get(p.recipient);
+      const recipient = resolve.get(p.recipient)!;
+      const r = acct.get(recipient);
       const bal = available.get(p.source)!;
       let reason: string | null = null;
-      if (!r || r.kind !== 'wallet') reason = 'recipient_invalid';
+      // Ownership is checked before any other property, so nothing about a foreign account leaks.
+      // (Resolution above already guarantees ownership; this is defence in depth.)
+      if (!r || r.kind !== 'wallet' || r.tenantId !== batch.tenantId) reason = 'recipient_invalid';
       else if (r.frozen) reason = 'recipient_account_frozen';
-      // Tenant isolation: a batch may only credit wallets owned by its own tenant. Without this,
-      // tenant A could pay into (or pre-claim, via auto-provisioning) tenant B's wallet ids.
-      else if (r.tenantId !== batch.tenantId) reason = 'recipient_other_tenant';
       else if (acct.get(p.source)!.frozen) reason = 'source_account_frozen';
       else if (bal < p.amount) reason = 'insufficient_funds';
       if (reason) {
@@ -291,10 +306,10 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
       const fee = platformFee(p.amount);
       available.set(p.source, bal - p.amount);
       add(p.source, -p.amount);
-      add(p.recipient, p.amount - fee);
+      add(recipient, p.amount - fee);
       add(ESCROW_ACCOUNT_ID, fee);
       ledger.push({ type: 'payout', ref: String(p.id), account: p.source, amount: -p.amount });
-      ledger.push({ type: 'payout', ref: String(p.id), account: p.recipient, amount: p.amount - fee });
+      ledger.push({ type: 'payout', ref: String(p.id), account: recipient, amount: p.amount - fee });
       if (fee > 0) ledger.push({ type: 'payout_fee', ref: String(p.id), account: ESCROW_ACCOUNT_ID, amount: fee });
       upd.push({ id: p.id, status: 'SETTLED', fee, reason: null });
     }

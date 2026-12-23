@@ -42,7 +42,7 @@ Unit tests: `cd backend && npm ci && npm test`.
 
 `acct_r_frozen_1..3` are frozen recipients: payouts to them FAIL, so the failure rate has data.
 
-A batch can only pay wallets its own tenant owns. A payout to another tenant's wallet ends `FAILED` with `recipient_other_tenant`. Unknown recipient ids are auto-created for the uploading tenant.
+A CSV recipient id is looked up only inside the uploading tenant. If the tenant already owns a wallet with that id, the payout goes there. Otherwise it goes to an auto-created wallet `<tenant>:<id>`, for example `acme:acct_r_000123`. A tenant can't pay into, pre-claim, or learn anything about another tenant's wallets, even when the ids match.
 
 **Demo shortcuts (not for production):**
 - The dashboard has no login. It ships `admin_demo_key` to the browser and acts as each tenant through `X-Tenant-Id`. A real deployment would use operator login with a server-side session.

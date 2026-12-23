@@ -15,8 +15,8 @@ import { getMockMode, listEvents, MOCK_MODES, MockMode, replayEvents, setMockMod
 import { MAX_AMOUNT_CENTS } from '../lib/csv';
 
 const TransferBody = z.object({
-  from_account_id: z.string().min(1).max(64),
-  to_account_id: z.string().min(1).max(64),
+  from_account_id: z.string().min(1).max(160),
+  to_account_id: z.string().min(1).max(160),
   amount_cents: z.number().int().positive().max(MAX_AMOUNT_CENTS),
 }).strict();
 
