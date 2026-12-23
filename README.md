@@ -53,7 +53,7 @@ A CSV recipient id is looked up only inside the uploading tenant. If the tenant 
 
 | Method & path | |
 |---|---|
-| `POST /transfers` | `{from_account_id, to_account_id, amount_cents}` · `Idempotency-Key` required |
+| `POST /transfers` | `{from_account_id, to_account_id, amount_cents}` · `Idempotency-Key` required · both accounts must belong to the caller; any other account gets the same 404 as a missing one |
 | `POST /tenants/:id/payout-batches` | multipart `file` · `Idempotency-Key` required |
 | `GET /tenants/:id/payout-batches[/:bid]` | progress: rows, invalid, skipped, settled, failed, rows/s |
 | `GET /tenants/:id/payout-batches/:bid/errors.csv` | streamed error report |

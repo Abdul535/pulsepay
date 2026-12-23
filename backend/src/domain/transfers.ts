@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { Tx } from '../db';
 import { accounts, ledgerEntries, transfers } from '../schema';
 import { ESCROW_ACCOUNT_ID } from '../lib/money';
@@ -24,12 +24,14 @@ export async function executeTransfer(tx: Tx, tenantId: string, input: TransferI
   if (to === ESCROW_ACCOUNT_ID || from === ESCROW_ACCOUNT_ID) return err(422, 'escrow_forbidden', 'escrow account cannot be used for transfers');
 
   const rows = await tx.select({ id: accounts.id, tenantId: accounts.tenantId, balance: accounts.balanceCents, frozen: accounts.frozen })
-    .from(accounts).where(inArray(accounts.id, [from, to])).orderBy(accounts.id).for('update');
+    // Tenant isolation: both sides must be the caller's own accounts. Other tenants' accounts are
+    // filtered out in SQL, so they look exactly like missing ones (same 404, checked before frozen
+    // or balance) and are never locked: no cross-tenant transfers and no existence/state oracle.
+    .from(accounts).where(and(inArray(accounts.id, [from, to]), eq(accounts.tenantId, tenantId)))
+    .orderBy(accounts.id).for('update');
   const src = rows.find((r) => r.id === from);
   const dst = rows.find((r) => r.id === to);
   if (!src || !dst) return err(404, 'account_not_found', `account ${!src ? from : to} not found`);
-  // Tenant isolation: you can only spend from your own tenant's wallets.
-  if (src.tenantId !== tenantId) return err(403, 'forbidden', 'source account belongs to another tenant');
   if (src.frozen || dst.frozen) return err(422, 'account_frozen', 'account is frozen');
   if (src.balance < amount) return err(422, 'insufficient_funds', 'insufficient funds');
 
