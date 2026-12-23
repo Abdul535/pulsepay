@@ -32,6 +32,7 @@ export async function withIdempotency(
     if (ins.length === 0) {
       const [row] = await tx.select({ requestHash: ik.requestHash, code: ik.responseCode, body: ik.responseBody })
         .from(ik).where(where);
+      // Same key, different payload: almost certainly a client bug, so refuse loudly instead of guessing.
       if (row.requestHash !== requestHash) throw new IdempotencyConflictError();
       return { status: row.code!, body: row.body, replayed: true };
     }

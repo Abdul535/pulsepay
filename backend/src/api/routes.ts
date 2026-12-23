@@ -14,13 +14,17 @@ import { systemBalance } from '../domain/balance';
 import { getMockMode, listEvents, MOCK_MODES, MockMode, replayEvents, setMockMode, webhookStats } from '../domain/webhooks';
 import { MAX_AMOUNT_CENTS } from '../lib/csv';
 
+// .strict() rejects unknown fields, so a typo like "amount" fails loudly instead of being ignored.
+// Account ids allow up to 160 chars because scoped wallets are "<tenant>:<recipient id>".
 const TransferBody = z.object({
   from_account_id: z.string().min(1).max(160),
   to_account_id: z.string().min(1).max(160),
   amount_cents: z.number().int().positive().max(MAX_AMOUNT_CENTS),
 }).strict();
 
-type TP = { Params: { id: string } };
+type TP = { Params: { id: string } }; // routes under /tenants/:id/*
+
+// Every /tenants/:id/* handler calls assertTenant first: a tenant key can only reach its own data.
 
 export function registerRoutes(app: FastifyInstance) {
   // ---------- wallets & transfers ----------
@@ -28,8 +32,11 @@ export function registerRoutes(app: FastifyInstance) {
     const tenantId = actingTenant(req);
     const key = idempotencyKey(req);
     const body = TransferBody.parse(req.body);
+    // The request hash uses canonical JSON (sorted keys), so the same payload with keys in a different
+    // order still counts as "the same request" and replays instead of returning 409.
     const res = await withIdempotency(tenantId, 'transfers', key, sha256(canonicalJson(body)),
       (tx) => executeTransfer(tx, tenantId, body));
+    // A replay returns the original status and body exactly. The header tells the client it was a replay.
     reply.header('idempotent-replayed', String(res.replayed));
     return reply.code(res.status).send(res.body);
   });
@@ -63,7 +70,10 @@ export function registerRoutes(app: FastifyInstance) {
     const key = idempotencyKey(req);
     const file = await req.file();
     if (!file) throw new HttpError(400, 'file_required', 'multipart field "file" with a CSV is required');
+    // Stream the upload to disk (hashing it on the way), then return 202 right away. The worker does
+    // the heavy lifting, so a 500k-row file never sits in API memory and never blocks a request.
     const upload = await saveUpload(file.file);
+    // Multipart stops reading at the size limit and only sets this flag, so check it after the stream ends.
     if (file.file.truncated) throw new HttpError(413, 'file_too_large', 'file exceeds the upload limit');
     if (upload.bytes === 0) throw new HttpError(400, 'empty_file', 'file is empty');
     const res = await createBatch(req.params.id, key, upload);
@@ -89,6 +99,7 @@ export function registerRoutes(app: FastifyInstance) {
     if (!b) throw new HttpError(404, 'not_found', 'batch not found');
     reply.header('content-type', 'text/csv; charset=utf-8');
     reply.header('content-disposition', `attachment; filename="batch-${b.id}-errors.csv"`);
+    // Stream the report page by page, so 100k+ error rows never sit in memory at once.
     const { Readable } = await import('node:stream');
     return reply.send(Readable.from(errorReportCsv(b.id)));
   });
@@ -101,6 +112,8 @@ export function registerRoutes(app: FastifyInstance) {
     return listPayouts(req.params.id, { limit: Number(req.query.limit ?? 50), cursor: req.query.cursor, status });
   });
 
+  // "N new payouts since you loaded this page": the explorer keeps its own position steady during live
+  // ingestion, and this cheap count lets the UI show a "refresh" hint.
   app.get<TP & { Querystring: { as_of: string } }>('/tenants/:id/payouts/newer', async (req) => {
     assertTenant(req, req.params.id);
     return { newer: await newerSince(req.params.id, Number(req.query.as_of) || 0) };
@@ -123,6 +136,7 @@ export function registerRoutes(app: FastifyInstance) {
     return { data: await listEvents(req.params.id, req.query.status, Number(req.query.limit ?? 50), before) };
   });
 
+  // Replay puts a DEAD or SUPERSEDED event back to PENDING with fresh attempts. The dispatcher sends it again.
   app.post<{ Params: { id: string; eid: string } }>('/tenants/:id/webhooks/events/:eid/replay', async (req) => {
     assertTenant(req, req.params.id);
     const n = await replayEvents(req.params.id, [Number(req.params.eid)]);
@@ -135,6 +149,7 @@ export function registerRoutes(app: FastifyInstance) {
     return { replayed: await replayEvents(req.params.id, 'all-dead') };
   });
 
+  // Demo control: makes this tenant's mock receiver answer 200, 500, or after a 10s delay.
   app.get<TP>('/tenants/:id/mock-webhook/mode', async (req) => {
     assertTenant(req, req.params.id);
     return { mode: await getMockMode(req.params.id) };

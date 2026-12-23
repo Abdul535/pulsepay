@@ -14,5 +14,6 @@ export function verifySignature(secret: string, body: string, header: string | u
   const expected = crypto.createHmac('sha256', secret).update(`${t}.${body}`).digest('hex');
   const a = Buffer.from(expected);
   const b = Buffer.from(parts.v1);
+  // Constant-time compare, so response timing can't reveal how many leading characters matched.
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }

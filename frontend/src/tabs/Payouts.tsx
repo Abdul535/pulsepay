@@ -4,17 +4,20 @@ import { usePoll } from '../hooks';
 
 export function PayoutsTab({ tenant }: { tenant: string }) {
   const [status, setStatus] = useState('');
+  // Keyset cursors only go forward, so keep a stack of the ones we've visited: Prev = pop.
   const [cursors, setCursors] = useState<(string | null)[]>([null]); // stack for Prev
   const [page, setPage] = useState<any>(null);
   const [err, setErr] = useState<string | null>(null);
   const cursor = cursors[cursors.length - 1];
 
-  useEffect(() => { setCursors([null]); }, [tenant, status]);
+  useEffect(() => { setCursors([null]); }, [tenant, status]); // new filter = start again from page 1
   useEffect(() => {
     const qs = new URLSearchParams({ limit: '50', ...(cursor ? { cursor } : {}), ...(status ? { status } : {}) });
     api(`/tenants/${tenant}/payouts?${qs}`, { tenant }).then((p) => { setPage(p); setErr(null); }).catch((e) => setErr(e.message));
   }, [tenant, status, cursor]);
 
+  // Pages stay pinned to the page-1 snapshot (as_of_id) while a batch inserts rows. This just counts
+  // what arrived since, so the user chooses when to jump to the latest.
   const newer = usePoll(
     () => (page ? api(`/tenants/${tenant}/payouts/newer?as_of=${page.as_of_id}`, { tenant }) : Promise.resolve({ newer: 0 })),
     3000, [page?.as_of_id, tenant]);

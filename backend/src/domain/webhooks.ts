@@ -3,6 +3,8 @@ import { db } from '../db';
 import { webhookEvents as we } from '../schema';
 import { redis } from '../redis';
 
+// Mock receiver behaviour per tenant, stored in Redis so the api and mock-receiver processes share it.
+// ok = 200, error = 500, delay = respond after 10s.
 export type MockMode = 'ok' | 'error' | 'delay';
 export const MOCK_MODES: MockMode[] = ['ok', 'error', 'delay'];
 const modeKey = (t: string) => `mock:mode:${t}`;
@@ -35,6 +37,7 @@ export async function webhookStats(tenantId: string) {
   };
 }
 
+/** Events per status. GROUP BY over millions of events is too heavy to run on every 1s dashboard poll, so it's cached for 2s. */
 async function cachedCounts(tenantId: string) {
   const key = `wh:counts:${tenantId}`;
   const c = await redis.get(key);
@@ -46,6 +49,7 @@ async function cachedCounts(tenantId: string) {
   return out;
 }
 
+/** Newest first. `before` is a keyset cursor (an event id), so deep pages stay fast. */
 export async function listEvents(tenantId: string, status: string | undefined, limit: number, before?: number) {
   return db.select({
     id: we.id, payout_id: we.payoutId, event_type: we.eventType, state_version: we.stateVersion, status: we.status,
@@ -56,7 +60,12 @@ export async function listEvents(tenantId: string, status: string | undefined, l
     .orderBy(desc(we.id)).limit(Math.min(limit || 50, 200));
 }
 
-/** Manual replay: reset to PENDING, due now; the dispatcher picks it up on its next claim. */
+/**
+ * Manual replay: reset to PENDING, due now; the dispatcher picks it up on its next claim.
+ * attempts resets to 0, so the replay is treated as a first attempt and is always sent, even
+ * for a SUPERSEDED event, because an operator asked for it explicitly. Receivers still order by
+ * state_version, so an old state can't overwrite a newer one on their side.
+ */
 export async function replayEvents(tenantId: string, eventIds: number[] | 'all-dead') {
   const res = await db.update(we).set({
     status: 'PENDING', attempts: 0, replayCount: sql`${we.replayCount} + 1`, nextAttemptAt: sql`now()`, finishedAt: null,

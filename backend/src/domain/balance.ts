@@ -2,6 +2,7 @@ import { eq, sql } from 'drizzle-orm';
 import { db } from '../db';
 import { accounts, ledgerEntries } from '../schema';
 
+// Genesis entries are written once by the seed and never change, so compute them once per process.
 let genesisTotal: number | undefined;
 
 /**

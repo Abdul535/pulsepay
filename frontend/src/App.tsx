@@ -13,6 +13,7 @@ export function App() {
   const [tab, setTab] = useState<Tab>('Batches');
   const [tenant, setTenant] = useState('acme');
   const tenants = usePoll(() => api<{ data: any[] }>('/tenants'), 5000);
+  // Polled every second: the headline invariant. Even mid-batch it must always equal the genesis total.
   const bal = usePoll(() => api('/system/balance'), 1000);
 
   return (

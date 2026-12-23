@@ -22,6 +22,7 @@ const self = (path: string, init: RequestInit & { tenant: string }) =>
     headers: { 'x-api-key': config.adminApiKey, 'x-tenant-id': init.tenant, 'content-type': 'application/json', ...(init.headers ?? {}) },
   });
 
+/** Nearest-rank percentile, e.g. pct(latencies, 0.95) = p95. */
 const pct = (xs: number[], p: number) => {
   const s = [...xs].sort((a, b) => a - b);
   return s.length ? Math.round(s[Math.min(s.length - 1, Math.floor(p * s.length))]) : 0;
@@ -44,6 +45,8 @@ export function registerStress(app: FastifyInstance) {
     const sysBefore = await systemBalance();
     const t0 = Date.now();
 
+    // Fire all transfers at once. Half go A->B and half B->A, so they contend for the same two row
+    // locks in opposite directions: the classic deadlock setup, defused by locking in id order.
     const results = await Promise.all(Array.from({ length: count }, async (_, i) => {
       const [from, to] = i % 2 === 0 ? [a, b] : [b, a];
       // Large amounts (up to 80% of a balance) so some transfers MUST be rejected for insufficient funds.
@@ -67,6 +70,8 @@ export function registerStress(app: FastifyInstance) {
       body: JSON.stringify({ from_account_id: a, to_account_id: b, amount_cents: 2 }),
     });
 
+    // What "passed" means: money only moved between A and B (their sum is unchanged), nothing went
+    // negative, and the whole system still adds up to the genesis total.
     const after = await balances([a, b]);
     const sysAfter = await systemBalance();
     const byStatus: Record<string, number> = {};
@@ -95,7 +100,9 @@ export function registerStress(app: FastifyInstance) {
     requireAdmin(req);
     const count = Math.min(req.body?.count ?? 100, 1000);
     const tenant = req.body?.tenant ?? 'acme';
+    // Start cold, which is the worst case: without single-flight, all 100 requests would run the query.
     await invalidateAnalytics(tenant);
+    // Every real analytics query bumps this Redis counter, so (after - before) = queries that hit Postgres.
     const q0 = Number((await redis.get(DB_QUERY_COUNTER)) ?? 0);
     const t0 = Date.now();
     const runs = await Promise.all(Array.from({ length: count }, async () => {
@@ -120,10 +127,13 @@ export function registerStress(app: FastifyInstance) {
     const count = Math.min(req.body?.count ?? 100, 5000);
     const slow = req.body?.slow ?? 'globex';
     const healthy = req.body?.healthy ?? 'initech';
+    // Make one tenant's receiver hang for 10s and keep the other healthy. If lanes are truly isolated,
+    // the healthy tenant's latency stays flat while the slow one backs up.
     await setMockMode(slow, 'delay');
     await setMockMode(healthy, 'ok');
     const stamp = Date.now();
     const batches = [];
+    // Go through the normal batch path (CSV -> ingest -> settle), so each payout emits 2 events (created + settled).
     for (const tenant of [slow, healthy]) {
       const now = new Date().toISOString();
       let csv = 'external_ref,recipient_account_id,amount_cents,updated_at\n';

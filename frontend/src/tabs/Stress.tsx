@@ -36,6 +36,7 @@ export function StressTab() {
   );
 }
 
+/** Turns each stress result into a pass/fail, using the same rules the README describes. */
 function Summary({ id, r }: { id: string; r: any }) {
   const verdict =
     id === 'transfers' ? r.system_consistent && r.no_negative_balances && r.pair_total_unchanged && r.idempotency?.executed_once && r.idempotency?.same_key_different_body_status === 409

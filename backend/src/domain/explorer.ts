@@ -30,7 +30,7 @@ export async function listPayouts(tenantId: string, opts: { limit: number; curso
   const rows = await db.select(columns).from(payouts)
     .where(and(eq(payouts.tenantId, tenantId), lte(payouts.id, asOf), lt(payouts.id, before),
       opts.status ? eq(payouts.status, opts.status) : undefined))
-    .orderBy(desc(payouts.id)).limit(limit + 1);
+    .orderBy(desc(payouts.id)).limit(limit + 1); // fetch one extra row: if it exists, there's a next page
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
   const last = page[page.length - 1];
@@ -41,6 +41,7 @@ export async function listPayouts(tenantId: string, opts: { limit: number; curso
   };
 }
 
+/** How many payouts arrived after the page-1 snapshot (powers the "N new - refresh" hint). */
 export async function newerSince(tenantId: string, asOf: number) {
   const [r] = await db.select({ n: sql<number>`COUNT(*)::int` }).from(payouts)
     .where(and(eq(payouts.tenantId, tenantId), gt(payouts.id, asOf)));

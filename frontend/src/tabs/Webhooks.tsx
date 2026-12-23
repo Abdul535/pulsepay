@@ -4,6 +4,7 @@ import { usePoll } from '../hooks';
 
 const MODES = [['ok', '200 OK'], ['error', '500 Error'], ['delay', '10s Delay']] as const;
 
+/** One card per tenant, so you can watch a slow tenant back up while the healthy one stays fast. */
 function TenantCard({ tenant }: { tenant: string }) {
   const stats = usePoll(() => api(`/tenants/${tenant}/webhooks/stats`, { tenant }), 1500, [tenant]);
   const s = stats.data;
@@ -26,6 +27,7 @@ function TenantCard({ tenant }: { tenant: string }) {
         <dt>Superseded</dt><dd>{num(c.SUPERSEDED ?? 0)}</dd>
         <dt>Receiver saw</dt><dd><small>{Object.entries(s?.receiver ?? {}).map(([k, v]) => `${k} ${num(v as number)}`).join(' · ') || '-'}</small></dd>
       </dl>
+      {/* Mini bar chart of the last 20 deliveries, scaled so a full-height bar = 10s. */}
       <div className="spark" aria-label="Recent delivery latencies">
         {(s?.recent ?? []).slice().reverse().map((r: any, i: number) => (
           <i key={i} title={`${r.ms}ms ${r.code ?? ''}`} className={r.ok ? '' : 'bad'} style={{ height: `${Math.max(4, Math.min(100, (r.ms / 10000) * 100))}%` }} />

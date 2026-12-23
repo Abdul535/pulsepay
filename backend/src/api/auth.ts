@@ -12,6 +12,8 @@ import { config } from '../config';
 export type Principal = { tenantId: string | null; admin: boolean };
 declare module 'fastify' { interface FastifyRequest { principal: Principal } }
 
+// API key -> tenant, cached in memory for 60s so a request doesn't need a DB round-trip just to
+// authenticate. Trade-off: a revoked key keeps working for up to 60s in each API process.
 const keyCache = new Map<string, { tenantId: string; at: number }>();
 
 async function tenantForKey(key: string): Promise<string | null> {
@@ -28,9 +30,12 @@ export class HttpError extends Error {
 }
 
 export async function authenticate(req: FastifyRequest) {
+  // ?api_key= exists only so the dashboard's error-report download can be a plain link (demo shortcut,
+  // see README). Production would use a short-lived signed URL instead.
   const key = (req.headers['x-api-key'] as string) ?? (req.query as any)?.api_key;
   if (!key) throw new HttpError(401, 'unauthorized', 'missing X-Api-Key');
   if (key === config.adminApiKey) {
+    // Admin acts as whichever tenant X-Tenant-Id names, or no tenant (admin-only routes).
     req.principal = { admin: true, tenantId: (req.headers['x-tenant-id'] as string) ?? null };
     return;
   }
@@ -56,6 +61,7 @@ export function actingTenant(req: FastifyRequest): string {
   return t;
 }
 
+/** Required on every money-moving POST, so a client can safely retry after a timeout. */
 export function idempotencyKey(req: FastifyRequest): string {
   const k = req.headers['idempotency-key'];
   if (typeof k !== 'string' || !k || k.length > 255) {

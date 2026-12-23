@@ -38,6 +38,7 @@ export function BatchesTab({ tenant }: { tenant: string }) {
           <thead><tr><th>Batch</th><th>Status</th><th>Progress</th><th>Rows processed</th><th>Accepted</th><th>Invalid</th><th>Skipped</th><th>Settled</th><th>Failed</th><th>Throughput</th><th>Elapsed</th><th></th></tr></thead>
           <tbody>
             {(batches.data?.data ?? []).map((b) => {
+              // Progress bar: ingest is the first half (chunks done), settle the second half (payouts decided).
               const pct = b.status === 'COMPLETED' ? 100
                 : b.status === 'SETTLING' ? 50 + 50 * ((b.settled_count + b.failed_count) / Math.max(b.ingested_rows, 1))
                 : b.total_chunks ? 50 * (b.chunks_done / b.total_chunks) : 0;

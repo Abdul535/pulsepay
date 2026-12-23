@@ -38,8 +38,10 @@ export async function withTx<T>(fn: (tx: Tx) => Promise<T>, retries = 5): Promis
       return result;
     } catch (err: any) {
       await client.query('ROLLBACK').catch(() => {});
+      // 40001 serialization failure / 40P01 deadlock: Postgres rolled us back, and a retry is safe.
       const code = err?.code ?? err?.cause?.code;
       if ((code === '40001' || code === '40P01') && attempt < retries) {
+        // Exponential backoff plus jitter, so the two sides of a deadlock don't collide again in lockstep.
         await new Promise((r) => setTimeout(r, 10 * 2 ** attempt + Math.random() * 20));
         continue;
       }

@@ -36,16 +36,20 @@ export async function createBatch(tenantId: string, idempotencyKey: string, uplo
     const [tenant] = await tx.select({ mainAccountId: tenants.mainAccountId }).from(tenants).where(eq(tenants.id, tenantId));
     const id = crypto.randomUUID();
     const finalPath = path.join(config.uploadDir, `${id}.csv`);
+    // Rename inside the transaction: if the INSERT below fails, the file just sits unused on disk
+    // (harmless). What can't happen is a committed batch row pointing at a missing file.
     await fs.promises.rename(upload.filePath, finalPath);
     const [b] = await tx.insert(payoutBatches).values({
       id, tenantId, sourceAccountId: tenant.mainAccountId, filePath: finalPath, fileSha256: upload.sha256, fileBytes: upload.bytes,
     }).returning();
     return { status: 202, body: batchView(b) };
   });
+  // A replay means the batch already exists, so delete this duplicate copy of the file.
   if (res.replayed) await fs.promises.unlink(upload.filePath).catch(() => {});
   return res;
 }
 
+// Derived, not stored: ingest marks chunks done, so counting them can never drift from reality.
 const chunksDone = sql<number>`(SELECT COUNT(*)::int FROM ${payoutBatchChunks} c WHERE c.batch_id = ${payoutBatches.id} AND c.done)`;
 
 export async function listBatches(tenantId: string, limit = 20) {

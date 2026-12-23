@@ -12,6 +12,8 @@ import { getMockMode, statsKey } from '../domain/webhooks';
  * Behaves like a well-written consumer: verifies the HMAC signature, de-dupes by event id,
  * and ignores events whose state_version is older than what it already applied.
  */
+// Small in-memory caches, so a burst of 1000s of webhooks doesn't mean 1000s of DB/Redis lookups.
+// Secrets live for 30s; the mode only 500ms, so flipping it in the dashboard takes effect almost at once.
 const secrets = new Map<string, { secret: string; at: number }>();
 const modes = new Map<string, { mode: string; at: number }>();
 const applied = new Map<string, number>(); // payout_id -> highest state_version applied (bounded)
@@ -53,15 +55,19 @@ export function registerMockReceiver(app: FastifyInstance) {
         redis.hincrby(stats, 'responded_500', 1);
         return reply.code(500).send({ error: 'mock failure' });
       }
+      // Simulates a hanging consumer. The dispatcher's per-tenant lane is what keeps this from slowing other tenants.
       if (mode === 'delay') await new Promise((r) => setTimeout(r, 10_000));
 
       const evt = JSON.parse(body);
       const key = String(evt.data?.payout_id);
       const version = Number(evt.data?.state_version);
       const seen = applied.get(key) ?? 0;
+      // Ordering guard on the consumer side: never let an older state overwrite a newer one. Equal versions
+      // are duplicates (at-least-once delivery) and re-applying them is harmless.
       if (version < seen) {
         redis.hincrby(stats, 'stale_ignored', 1);
       } else {
+        // Bounded memory: Map keeps insertion order, so this evicts the oldest entry (a simple FIFO).
         if (applied.size >= MAX_APPLIED) applied.delete(applied.keys().next().value!);
         applied.set(key, version);
         redis.hincrby(stats, 'applied', 1);
