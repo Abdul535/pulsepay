@@ -49,8 +49,10 @@ export function registerStress(app: FastifyInstance) {
     // locks in opposite directions: the classic deadlock setup, defused by locking in id order.
     const results = await Promise.all(Array.from({ length: count }, async (_, i) => {
       const [from, to] = i % 2 === 0 ? [a, b] : [b, a];
-      // Large amounts (up to 80% of a balance) so some transfers MUST be rejected for insufficient funds.
-      const amount = 100_000 + Math.floor(Math.random() * 700_000);
+      // 10-80% of the smaller starting balance, so some transfers MUST be rejected for insufficient
+      // funds whatever the balances are (works for $100 wallets and $10,000 wallets alike).
+      const base = Math.min(before[a], before[b]);
+      const amount = Math.max(1, Math.floor(base * (0.1 + Math.random() * 0.7)));
       const r = await self('/transfers', {
         tenant, method: 'POST', headers: { 'idempotency-key': crypto.randomUUID() },
         body: JSON.stringify({ from_account_id: from, to_account_id: to, amount_cents: amount }),

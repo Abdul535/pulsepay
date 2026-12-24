@@ -130,6 +130,14 @@ async function readRange(path: string, start: number, end: number): Promise<Buff
 
 export type IngestResult = { alreadyDone: boolean; rows: number; ingested: number; invalid: number; skipped: number; created: number };
 
+/**
+ * Ingest ONE chunk (~5,000 CSV lines) in ONE transaction: validate rows, upsert payouts as CREATED,
+ * record bad rows, queue payout.created webhooks, bump counters, and mark the chunk done.
+ *
+ * Crash safety: all of that commits together or not at all. If the worker dies mid-chunk, the
+ * transaction rolls back and the chunk is still done=false, so the next attempt redoes exactly this
+ * chunk and nothing else. No money moves here; ingest only records what should be paid.
+ */
 export async function ingestChunk(batchId: string, chunkNo: number): Promise<IngestResult> {
   return withTx(async (tx) => {
     const c = payoutBatchChunks;
@@ -142,12 +150,14 @@ export async function ingestChunk(batchId: string, chunkNo: number): Promise<Ing
       .where(and(eq(c.batchId, batchId), eq(c.chunkNo, chunkNo)))
       .for('update', { of: c });
     if (!chunk) throw new Error(`chunk ${chunkNo} of ${batchId} missing`);
+    // Already ingested by an earlier (or concurrent zombie) attempt: do nothing. This is what makes a retry safe.
     if (chunk.done) return { alreadyDone: true, rows: 0, ingested: 0, invalid: 0, skipped: 0, created: 0 };
 
     const text = (await readRange(chunk.filePath, chunk.startByte, chunk.endByte)).toString('utf8');
     const lines = text.split('\n');
     if (lines[lines.length - 1] === '') lines.pop();
 
+    // A CSV may not pay the escrow account or the batch's own source wallet (paying yourself).
     const forbidden = new Set([ESCROW_ACCOUNT_ID, chunk.sourceAccountId]);
     const invalid: InvalidRow[] = [];
     const skipped: InvalidRow[] = [];
@@ -190,9 +200,12 @@ export async function ingestChunk(batchId: string, chunkNo: number): Promise<Ing
           source_account_id = EXCLUDED.source_account_id
         WHERE payouts.status = 'CREATED' AND EXCLUDED.source_updated_at > payouts.source_updated_at
         RETURNING id, external_ref, (xmax = 0) AS inserted`);
+      // RETURNING only lists rows actually written (the WHERE above filters out the losers).
+      // xmax = 0 is a Postgres trick: true for a freshly INSERTed row, false for an UPDATE of an existing one.
       ingested = up.length;
       createdIds = up.filter((r) => r.inserted).map((r) => Number(r.id));
 
+      // Some valid rows were not written. Look up why, so the error report can say so.
       if (ingested < valid.length) {
         const accepted = new Set(up.map((r) => r.external_ref));
         const rejected = valid.filter((r) => !accepted.has(r.externalRef));
@@ -209,6 +222,7 @@ export async function ingestChunk(batchId: string, chunkNo: number): Promise<Ing
           skipped.push({ lineNo: r.lineNo, raw: r.raw, reason });
         }
       }
+      // Only brand-new payouts get payout.created. An update of a still-CREATED payout is not a new state.
       if (createdIds.length) await insertOutboxEvents(tx, createdIds, 'payout.created');
     }
 
@@ -221,6 +235,8 @@ export async function ingestChunk(batchId: string, chunkNo: number): Promise<Ing
         batchId, lineNo: e.lineNo, kind: e.kind, reason: e.reason, raw: e.raw.slice(0, 2000),
       })));
     }
+    // The checkpoint. Marked done in the SAME transaction as the work, so "done" can never be true
+    // for work that didn't commit, or false for work that did.
     await tx.update(c).set({ done: true }).where(and(eq(c.batchId, batchId), eq(c.chunkNo, chunkNo)));
     await tx.update(b).set({
       totalRows: sql`${b.totalRows} + ${dataRows}`,
@@ -247,9 +263,22 @@ async function insertOutboxEvents(tx: Tx, payoutIds: number[], eventType: string
 
 export type SettleResult = { processed: number; settled: number; failed: number };
 
+/**
+ * Settle up to `limit` CREATED payouts of a batch in ONE transaction: this is where money moves.
+ *
+ *   1. lock the payouts             4. decide each payout in memory (running balance)
+ *   2. resolve/create recipients    5. apply all balance changes in one UPDATE
+ *   3. lock every wallet involved   6. ledger + status (v+1) + webhooks + counters
+ *
+ * Crash safety: everything above commits together. Killed at any point -> full rollback -> the
+ * payouts are still CREATED and the next attempt settles them. Already SETTLED/FAILED payouts are
+ * never selected again, so nobody is paid twice.
+ * Returns processed=0 when nothing is left, which tells the runner the batch is finished.
+ */
 export async function settleChunk(batchId: string, limit: number): Promise<SettleResult> {
   return withTx(async (tx) => {
     const [batch] = await tx.select({ tenantId: payoutBatches.tenantId }).from(payoutBatches).where(eq(payoutBatches.id, batchId));
+    // STEP 1 - lock the next CREATED payouts of this batch.
     // FOR UPDATE re-checks status after waiting on a lock, so a payout taken over by a newer
     // batch, or already settled by a zombie attempt, is never settled twice.
     const todo = await tx.select({
@@ -259,6 +288,7 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
       .orderBy(asc(payouts.id)).limit(limit).for('update');
     if (!todo.length) return { processed: 0, settled: 0, failed: 0 };
 
+    // STEP 2 - resolve each recipient to a wallet of THIS tenant, creating missing ones.
     // Recipients are wallets inside PulsePay; auto-provision unknown ones so money stays in-system
     // and the Total System Balance invariant holds.
     // Tenant isolation: a recipient id from a CSV resolves *inside the uploading tenant only*:
@@ -277,17 +307,24 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
     const recipientIds = [...resolve.values()];
     const sourceIds = [...new Set(todo.map((p) => p.source))];
     const lockIds = [...new Set([...sourceIds, ...recipientIds, ESCROW_ACCOUNT_ID])];
+    // STEP 3 - lock every wallet this chunk touches: source(s), recipients and escrow.
     // Global lock order = account id. Same rule as transfers -> no deadlocks.
     const accts = await tx.select({ id: accounts.id, tenantId: accounts.tenantId, balance: accounts.balanceCents, frozen: accounts.frozen, kind: accounts.kind })
       .from(accounts).where(inArray(accounts.id, lockIds)).orderBy(asc(accounts.id)).for('update');
     const acct = new Map(accts.map((a) => [a.id, a]));
+    // Running balance per source wallet. Decisions are made in order against what is LEFT, not the
+    // starting balance: with $100 and payouts of $60, $30, $20, the first two settle and the third
+    // fails with insufficient_funds.
     const available = new Map(sourceIds.map((id) => [id, acct.get(id)!.balance]));
 
+    // Net change per wallet across the whole chunk, applied in one statement in step 5.
     const delta = new Map<string, number>();
     const add = (id: string, v: number) => delta.set(id, (delta.get(id) ?? 0) + v);
     const upd: { id: number; status: 'SETTLED' | 'FAILED'; fee: number | null; reason: string | null }[] = [];
     const ledger: { type: string; ref: string; account: string; amount: number }[] = [];
 
+    // STEP 4 - decide each payout. Nothing is written yet; a FAILED payout moves no money and the
+    // rest of the chunk carries on.
     for (const p of todo) {
       const recipient = resolve.get(p.recipient)!;
       const r = acct.get(recipient);
@@ -303,6 +340,7 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
         upd.push({ id: p.id, status: 'FAILED', fee: null, reason });
         continue;
       }
+      // Money split for one payout, e.g. $10.00: source -1000, recipient +990, escrow +10 (sums to 0).
       const fee = platformFee(p.amount);
       available.set(p.source, bal - p.amount);
       add(p.source, -p.amount);
@@ -314,6 +352,8 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
       upd.push({ id: p.id, status: 'SETTLED', fee, reason: null });
     }
 
+    // STEP 5 - apply all balance changes in ONE statement (thousands of payouts, but only one row update
+    // per wallet). The rows are locked since step 3, so nobody else can change them in between.
     const deltas = [...delta.entries()].filter(([, v]) => v !== 0).sort(([a], [b]) => (a < b ? -1 : 1));
     if (deltas.length) {
       await tx.execute(sql`
@@ -321,6 +361,8 @@ export async function settleChunk(batchId: string, limit: number): Promise<Settl
         FROM unnest(${arr(deltas.map(([id]) => id))}::text[], ${arr(deltas.map(([, v]) => v))}::bigint[]) AS d(id, delta)
         WHERE a.id = d.id`);
     }
+    // STEP 6 - record: ledger rows, payout status, webhooks, counters. All in this same transaction, so
+    // a webhook says "settled" only if the money really moved.
     if (ledger.length) {
       await tx.execute(sql`
         INSERT INTO ledger_entries (txn_type, txn_ref, account_id, amount_cents)

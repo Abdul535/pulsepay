@@ -5,8 +5,10 @@ import { BatchesTab } from './tabs/Batches';
 import { PayoutsTab } from './tabs/Payouts';
 import { WebhooksTab } from './tabs/Webhooks';
 import { StressTab } from './tabs/Stress';
+import { AccountsTab } from './tabs/Accounts';
+import { TransfersTab } from './tabs/Transfers';
 
-const TABS = ['Batches', 'Payouts', 'Webhooks', 'Stress'] as const;
+const TABS = ['Batches', 'Payouts', 'Accounts', 'Transfers', 'Webhooks', 'Stress'] as const;
 type Tab = (typeof TABS)[number];
 
 export function App() {
@@ -40,6 +42,8 @@ export function App() {
       <main>
         {tab === 'Batches' && <BatchesTab tenant={tenant} />}
         {tab === 'Payouts' && <PayoutsTab tenant={tenant} />}
+        {tab === 'Accounts' && <AccountsTab tenant={tenant} />}
+        {tab === 'Transfers' && <TransfersTab tenant={tenant} />}
         {tab === 'Webhooks' && <WebhooksTab tenants={(tenants.data?.data ?? []).map((t) => t.id)} />}
         {tab === 'Stress' && <StressTab />}
       </main>

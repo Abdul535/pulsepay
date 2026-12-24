@@ -52,6 +52,8 @@ async function claimBatch() {
 async function runBatch(batch: { id: string; tenant_id: string; status: string; attempts: number }) {
   const log = logger.child({ batchId: batch.id, tenantId: batch.tenant_id, attempt: batch.attempts });
   let leaseLost = false;
+  // Heartbeat: renew the lease every lease/3 (5s of a 15s lease), so 2 missed beats are tolerated.
+  // Renewal only succeeds while WE still own it; 0 rows updated = someone took over = stop.
   const heartbeat = setInterval(async () => {
     try {
       const r = await db.update(payoutBatches).set({ leaseExpiresAt: leaseUntil() })
@@ -68,18 +70,24 @@ async function runBatch(batch: { id: string; tenant_id: string; status: string; 
   };
 
   try {
+    // A batch that crashes the worker every time must not loop forever.
     if (batch.attempts > MAX_ATTEMPTS) {
       await setBatchStatus(batch.id, 'FAILED', `gave up after ${MAX_ATTEMPTS} attempts`);
       return;
     }
     log.info({ status: batch.status }, batch.attempts > 1 ? 'resuming batch' : 'starting batch');
     const t0 = Date.now();
+    // PHASE 1 - plan: split the file into chunks. A retry reuses the plan saved by an earlier attempt.
     await prepareBatch(batch.id, config.ingestChunkRows);
+
+    // PHASE 2 - ingest. Resume point = "chunks not done yet", read from the database. After a crash at
+    // chunk 36, this list starts at 36: chunks 0-35 committed and are skipped.
 
     const pending = await db.select({ chunkNo: payoutBatchChunks.chunkNo }).from(payoutBatchChunks)
       .where(and(eq(payoutBatchChunks.batchId, batch.id), eq(payoutBatchChunks.done, false)))
       .orderBy(asc(payoutBatchChunks.chunkNo));
     for (const { chunkNo } of pending) {
+      // Stop BEFORE starting more work if another worker has taken over (we were too slow to heartbeat).
       checkLease();
       const r = await ingestChunk(batch.id, chunkNo);
       log.debug({ chunk: chunkNo, ...r }, 'chunk ingested');
@@ -87,6 +95,8 @@ async function runBatch(batch: { id: string; tenant_id: string; status: string; 
     await setBatchStatus(batch.id, 'SETTLING');
     log.info({ chunks: pending.length, ms: Date.now() - t0 }, 'ingest phase done');
 
+    // PHASE 3 - settle in transactions of up to 2,000 payouts until none are CREATED. The resume point
+    // is again the database ("which payouts are still CREATED?"), so a restart just carries on.
     while (true) {
       checkLease();
       const r = await settleChunk(batch.id, config.settleChunkRows);
@@ -111,6 +121,7 @@ async function runBatch(batch: { id: string; tenant_id: string; status: string; 
   } finally {
     clearInterval(heartbeat);
   }
+  // Finished (or gave up): release the lease, but only if it's still ours.
   await db.update(payoutBatches).set({ leaseOwner: null, leaseExpiresAt: null })
     .where(and(eq(payoutBatches.id, batch.id), eq(payoutBatches.leaseOwner, WORKER_ID))).catch(() => {});
 }

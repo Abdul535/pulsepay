@@ -14,7 +14,7 @@ nav button.on { background: var(--ink); color: var(--bg); }
 main { padding: 16px 20px 60px; max-width: 1400px; }
 h2 { font-size: 18px; margin: 20px 0 10px; }
 h3 { margin: 0 0 8px; }
-button, select, input[type=file] { font: inherit; padding: 6px 12px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 4px; cursor: pointer; }
+button, select, input[type=file], input:not([type]) { font: inherit; padding: 6px 12px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 4px; cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }

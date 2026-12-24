@@ -25,6 +25,7 @@ export function BatchesTab({ tenant }: { tenant: string }) {
 
   return (
     <section>
+      <SinglePayout tenant={tenant} onSent={batches.refresh} />
       <h2>Bulk payout upload</h2>
       <div className="row">
         <input id="csv" ref={fileRef} type="file" accept=".csv,text/csv" onChange={() => setKey(crypto.randomUUID())} />
@@ -59,5 +60,46 @@ export function BatchesTab({ tenant }: { tenant: string }) {
       </div>
       <p className="muted">Invalid = malformed rows. Skipped = valid rows not applied (stale updated_at, duplicate in file, or payout already settled).</p>
     </section>
+  );
+}
+
+/**
+ * Test helper: send ONE payout. It is uploaded as a one-row CSV batch, so it takes exactly the same
+ * path as a 500k-row file (validation, balance check, 1% fee, webhooks) with no special backend code.
+ */
+function SinglePayout({ tenant, onSent }: { tenant: string; onSent: () => void }) {
+  const [recipient, setRecipient] = useState('acct_r_test_1');
+  const [dollars, setDollars] = useState('10.00');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  async function send() {
+    const cents = Math.round(Number(dollars) * 100);
+    if (!recipient.trim()) return setMsg('Enter a recipient account id');
+    if (!Number.isFinite(cents) || cents <= 0) return setMsg('Enter an amount above $0');
+    setBusy(true); setMsg(null);
+    try {
+      const ref = `manual-${Date.now()}`;
+      const csv = `external_ref,recipient_account_id,amount_cents,updated_at\n${ref},${recipient.trim()},${cents},${new Date().toISOString()}\n`;
+      const form = new FormData();
+      form.append('file', new Blob([csv], { type: 'text/csv' }), `${ref}.csv`);
+      // A fresh key per click: each click is a new payout. (Network retries inside one click reuse it.)
+      const b = await api(`/tenants/${tenant}/payout-batches`, { method: 'POST', tenant, form, headers: { 'idempotency-key': ref } });
+      setMsg(`Payout ${ref} queued as batch ${b.id.slice(0, 8)}. Watch it settle below.`);
+      onSent();
+    } catch (e: any) { setMsg(e.message); } finally { setBusy(false); }
+  }
+
+  return (
+    <>
+      <h2>Single payout (testing)</h2>
+      <div className="row">
+        <label>Recipient <input id="sp-recipient" value={recipient} onChange={(e) => setRecipient(e.target.value)} /></label>
+        <label>Amount $ <input id="sp-amount" value={dollars} inputMode="decimal" size={8} onChange={(e) => setDollars(e.target.value)} /></label>
+        <button className="primary" disabled={busy} onClick={send}>{busy ? 'Sending…' : `Pay from ${tenant}`}</button>
+        {msg && <span className="note">{msg}</span>}
+      </div>
+      <p className="muted">Paid from the tenant's main wallet. The recipient gets 99%, the 1% fee goes to escrow. Try <code>acct_r_frozen_1</code> (as acme) or an amount above the balance to see a FAILED payout.</p>
+    </>
   );
 }
