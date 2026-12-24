@@ -411,5 +411,6 @@ export function batchView(b: Batch & { chunksDone?: number | null }) {
     throughput_rows_per_sec: elapsedSec ? Math.round(b.totalRows / elapsedSec) : 0,
     elapsed_sec: Math.round(elapsedSec * 10) / 10,
     created_at: b.createdAt, started_at: b.startedAt, ingested_at: b.ingestedAt, completed_at: b.completedAt,
+    trace_id: b.traceId,
   };
 }

@@ -11,9 +11,27 @@ import { registerRoutes } from './routes';
 import { registerStress } from './stress';
 import { registerMockReceiver } from '../mock-receiver/handler';
 import { IdempotencyConflictError } from '../lib/idempotency';
+import { newTraceId, traceIdFrom } from '../lib/trace';
+import { gauge, httpDuration, registry } from '../metrics';
+import { systemBalance } from '../domain/balance';
 
 // JSON bodies are capped at 1MB. CSVs come in through multipart, which has its own 200MB limit below.
-const app = Fastify({ loggerInstance: logger as unknown as FastifyBaseLogger, disableRequestLogging: false, bodyLimit: 1024 * 1024 });
+// The request id IS the trace id: taken from an incoming W3C `traceparent` header, or freshly made.
+// Every log line of the request carries it as trace_id, and batch uploads hand it on to the worker.
+const app = Fastify({
+  loggerInstance: logger as unknown as FastifyBaseLogger, disableRequestLogging: false, bodyLimit: 1024 * 1024,
+  genReqId: (req) => traceIdFrom(req.headers.traceparent) ?? newTraceId(),
+  requestIdLogLabel: 'trace_id',
+});
+
+// Echo the trace id, so a client (or the k6 suite) can quote it when something looks wrong.
+app.addHook('onRequest', async (req, reply) => { reply.header('x-trace-id', req.id); });
+// Latency per route pattern. Unmatched URLs share one label so random paths can't grow the series count.
+app.addHook('onResponse', async (req, reply) => {
+  const route = req.routeOptions.url ?? 'unmatched';
+  if (route === '/metrics') return;
+  httpDuration.observe({ method: req.method, route, status: String(reply.statusCode) }, reply.elapsedTime / 1000);
+});
 
 // The dashboard is served from the same origin through nginx. CORS is only for local dev, and the
 // exposed headers let the UI read the idempotency-replay flag and the download filename.
@@ -39,6 +57,24 @@ app.setErrorHandler((err: any, req, reply) => {
 app.get('/healthz', async () => {
   await db.execute(sql`SELECT 1`);
   return { ok: true };
+});
+
+// Prometheus scrapes this inside the compose network. nginx doesn't forward it, so it isn't public.
+app.get('/metrics', async (_req, reply) => reply.type(registry.contentType).send(await registry.metrics()));
+
+// The money invariant as a metric: total balance minus genesis must stay 0, and no balance may be
+// negative. One cheap SUM per scrape; ops/prometheus/alerts.yml pages if either is ever non-zero.
+// Both gauges are read in the same scrape, so they share one query.
+let balanceScrape: { at: number; p: ReturnType<typeof systemBalance> } | undefined;
+const scrapeBalance = () => {
+  if (!balanceScrape || Date.now() - balanceScrape.at > 1000) balanceScrape = { at: Date.now(), p: systemBalance() };
+  return balanceScrape.p;
+};
+gauge('pulsepay_system_balance_drift_cents', 'SUM(balances) - genesis total; must always be 0', [], async (g) => {
+  try { const b = await scrapeBalance(); g.set(b.total_cents - b.expected_cents); } catch { /* keep the last value */ }
+});
+gauge('pulsepay_negative_balance_accounts', 'Accounts with a negative balance; must always be 0', [], async (g) => {
+  try { g.set((await scrapeBalance()).negative_accounts); } catch { /* keep the last value */ }
 });
 
 // The built-in mock receiver (also deployed standalone as the mock-receiver service).

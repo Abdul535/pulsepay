@@ -31,7 +31,7 @@ export async function saveUpload(stream: Readable): Promise<{ filePath: string; 
  * The batch is committed as QUEUED; a worker picks it up by claiming a lease on it (see worker/batch-runner.ts).
  * Because the hand-off is a committed row, there is no window where the upload is accepted but lost.
  */
-export async function createBatch(tenantId: string, idempotencyKey: string, upload: { filePath: string; sha256: string; bytes: number }) {
+export async function createBatch(tenantId: string, idempotencyKey: string, upload: { filePath: string; sha256: string; bytes: number }, traceId?: string) {
   const res = await withIdempotency(tenantId, 'payout-batches', idempotencyKey, upload.sha256, async (tx) => {
     const [tenant] = await tx.select({ mainAccountId: tenants.mainAccountId }).from(tenants).where(eq(tenants.id, tenantId));
     const id = crypto.randomUUID();
@@ -40,7 +40,7 @@ export async function createBatch(tenantId: string, idempotencyKey: string, uplo
     // (harmless). What can't happen is a committed batch row pointing at a missing file.
     await fs.promises.rename(upload.filePath, finalPath);
     const [b] = await tx.insert(payoutBatches).values({
-      id, tenantId, sourceAccountId: tenant.mainAccountId, filePath: finalPath, fileSha256: upload.sha256, fileBytes: upload.bytes,
+      id, tenantId, sourceAccountId: tenant.mainAccountId, filePath: finalPath, fileSha256: upload.sha256, fileBytes: upload.bytes, traceId,
     }).returning();
     return { status: 202, body: batchView(b) };
   });

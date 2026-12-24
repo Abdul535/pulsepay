@@ -4,6 +4,7 @@ import { platformFee } from '../src/lib/money';
 import { signPayload, verifySignature } from '../src/lib/signature';
 import { canonicalJson } from '../src/lib/hash';
 import { decodeCursor, encodeCursor } from '../src/lib/cursor';
+import { newTraceId, traceIdFrom, traceparent } from '../src/lib/trace';
 
 describe('parseCsvLine', () => {
   it('parses plain and quoted fields', () => {
@@ -93,5 +94,22 @@ describe('csvEscape', () => {
     expect(csvEscape('ref-1,acct_a,100')).toBe('"ref-1,acct_a,100"');
     expect(csvEscape(-5)).toBe('-5');
     expect(csvEscape('plain')).toBe('plain');
+  });
+});
+
+describe('trace context', () => {
+  it('continues an incoming traceparent', () => {
+    expect(traceIdFrom('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01')).toBe('4bf92f3577b34da6a3ce929d0e0e4736');
+  });
+  it('ignores missing, malformed and all-zero headers', () => {
+    expect(traceIdFrom(undefined)).toBeNull();
+    expect(traceIdFrom('garbage')).toBeNull();
+    expect(traceIdFrom('00-00000000000000000000000000000000-00f067aa0ba902b7-01')).toBeNull();
+  });
+  it('emits a header that parses back to the same trace id, with a fresh span', () => {
+    const id = newTraceId();
+    const a = traceparent(id);
+    expect(traceIdFrom(a)).toBe(id);
+    expect(traceparent(id)).not.toBe(a);
   });
 });

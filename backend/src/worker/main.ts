@@ -2,6 +2,7 @@ import { logger } from '../logger';
 import { pool } from '../db';
 import { startBatchRunner, stopBatchRunner } from './batch-runner';
 import { startDispatcher, stopDispatcher } from './dispatcher';
+import { startMetricsServer } from '../metrics';
 
 /**
  * One image, two roles (separate containers so a webhook storm can't slow CSV ingestion):
@@ -13,6 +14,7 @@ const role = process.env.ROLE ?? 'all';
 
 async function main() {
   logger.info({ role }, 'worker starting');
+  startMetricsServer();
   if (role === 'webhooks' || role === 'all') await startDispatcher();
   if (role === 'batches' || role === 'all') void startBatchRunner();
 }

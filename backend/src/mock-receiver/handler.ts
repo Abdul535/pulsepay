@@ -5,6 +5,7 @@ import { tenants } from '../schema';
 import { redis } from '../redis';
 import { verifySignature } from '../lib/signature';
 import { getMockMode, statsKey } from '../domain/webhooks';
+import { counter } from '../metrics';
 
 /**
  * Built-in mock tenant endpoint: POST /mock-webhook/:tenantId
@@ -18,6 +19,13 @@ const secrets = new Map<string, { secret: string; at: number }>();
 const modes = new Map<string, { mode: string; at: number }>();
 const applied = new Map<string, number>(); // payout_id -> highest state_version applied (bounded)
 const MAX_APPLIED = 200_000;
+
+// The receiver's side of the story, next to the dispatcher's: Redis stats feed the dashboard, the counter feeds Prometheus.
+const received = counter('pulsepay_mock_webhook_received_total', 'Mock receiver results', ['tenant', 'result']);
+const record = (tenantId: string, result: string) => {
+  redis.hincrby(statsKey(tenantId), result, 1);
+  received.inc({ tenant: tenantId, result });
+};
 
 async function secretFor(tenantId: string) {
   const c = secrets.get(tenantId);
@@ -43,16 +51,15 @@ export function registerMockReceiver(app: FastifyInstance) {
 
     scope.post<{ Params: { tenantId: string } }>('/mock-webhook/:tenantId', async (req, reply) => {
       const { tenantId } = req.params;
-      const stats = statsKey(tenantId);
       const body = req.body as string;
       const secret = await secretFor(tenantId);
       if (!secret || !verifySignature(secret, body, req.headers['x-pulsepay-signature'] as string)) {
-        redis.hincrby(stats, 'invalid_signature', 1);
+        record(tenantId, 'invalid_signature');
         return reply.code(401).send({ error: 'invalid signature' });
       }
       const mode = await modeFor(tenantId);
       if (mode === 'error') {
-        redis.hincrby(stats, 'responded_500', 1);
+        record(tenantId, 'responded_500');
         return reply.code(500).send({ error: 'mock failure' });
       }
       // Simulates a hanging consumer. The dispatcher's per-tenant lane is what keeps this from slowing other tenants.
@@ -65,14 +72,14 @@ export function registerMockReceiver(app: FastifyInstance) {
       // Ordering guard on the consumer side: never let an older state overwrite a newer one. Equal versions
       // are duplicates (at-least-once delivery) and re-applying them is harmless.
       if (version < seen) {
-        redis.hincrby(stats, 'stale_ignored', 1);
+        record(tenantId, 'stale_ignored');
       } else {
         // Bounded memory: Map keeps insertion order, so this evicts the oldest entry (a simple FIFO).
         if (applied.size >= MAX_APPLIED) applied.delete(applied.keys().next().value!);
         applied.set(key, version);
-        redis.hincrby(stats, 'applied', 1);
+        record(tenantId, 'applied');
       }
-      redis.hincrby(stats, 'responded_200', 1);
+      record(tenantId, 'responded_200');
       return reply.code(200).send({ received: true });
     });
   });

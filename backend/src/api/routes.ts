@@ -13,6 +13,7 @@ import { getAnalytics } from '../domain/analytics';
 import { systemBalance } from '../domain/balance';
 import { getMockMode, listEvents, MOCK_MODES, MockMode, replayEvents, setMockMode, webhookStats } from '../domain/webhooks';
 import { MAX_AMOUNT_CENTS } from '../lib/csv';
+import { analyticsRequests, transfersTotal } from '../metrics';
 
 // .strict() rejects unknown fields, so a typo like "amount" fails loudly instead of being ignored.
 // Account ids allow up to 160 chars because scoped wallets are "<tenant>:<recipient id>".
@@ -38,6 +39,7 @@ export function registerRoutes(app: FastifyInstance) {
       (tx) => executeTransfer(tx, tenantId, body));
     // A replay returns the original status and body exactly. The header tells the client it was a replay.
     reply.header('idempotent-replayed', String(res.replayed));
+    transfersTotal.inc({ status: String(res.status), replayed: String(res.replayed) });
     return reply.code(res.status).send(res.body);
   });
 
@@ -76,7 +78,8 @@ export function registerRoutes(app: FastifyInstance) {
     // Multipart stops reading at the size limit and only sets this flag, so check it after the stream ends.
     if (file.file.truncated) throw new HttpError(413, 'file_too_large', 'file exceeds the upload limit');
     if (upload.bytes === 0) throw new HttpError(400, 'empty_file', 'file is empty');
-    const res = await createBatch(req.params.id, key, upload);
+    // req.id is the request's trace id: the worker logs it, and webhooks for this batch carry it.
+    const res = await createBatch(req.params.id, key, upload, req.id);
     reply.header('idempotent-replayed', String(res.replayed));
     return reply.code(res.status).send(res.body);
   });
@@ -121,7 +124,9 @@ export function registerRoutes(app: FastifyInstance) {
 
   app.get<TP>('/tenants/:id/analytics', async (req) => {
     assertTenant(req, req.params.id);
-    return getAnalytics(req.params.id);
+    const res = await getAnalytics(req.params.id);
+    analyticsRequests.inc({ source: res.cache.source });
+    return res;
   });
 
   // ---------- webhooks ----------

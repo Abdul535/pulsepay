@@ -1,0 +1,10 @@
+# Loads every dashboard JSON in /var/lib/grafana/dashboards (ops/grafana/dashboards in the repo).
+# The JSON file is the source of truth: change it there, not in the UI.
+apiVersion: 1
+providers:
+  - name: pulsepay
+    folder: PulsePay
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

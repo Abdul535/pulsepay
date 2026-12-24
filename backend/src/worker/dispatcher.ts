@@ -7,6 +7,8 @@ import { config } from '../config';
 import { logger } from '../logger';
 import { signPayload } from '../lib/signature';
 import { latencyKey } from '../domain/webhooks';
+import { traceparent } from '../lib/trace';
+import { gauge, webhookDeliveries, webhookDuration } from '../metrics';
 
 /**
  * Webhook dispatcher: reads the outbox (webhook_events) directly from Postgres.
@@ -32,15 +34,20 @@ type Lane = {
   tenantId: string; url: string | null; secret: string;
   inflight: number; agent: Agent; wake?: () => void;
 };
-/** A claimed event, plus the payout's state_version right now (to detect stale retries). */
+/** A claimed event, plus the payout's state_version right now (to detect stale retries) and its batch's trace id. */
 type Claimed = {
   id: number; payout_id: number; event_type: string; state_version: number; payload: any;
-  attempts: number; created_at: Date; current_version: number | null;
+  attempts: number; created_at: Date; current_version: number | null; trace_id: string | null;
 };
 /** The result of one delivery attempt, queued for the batched status writer. delayMs is the retry wait when status is PENDING. */
 type Outcome = { id: number; status: 'PENDING' | 'DELIVERED' | 'DEAD' | 'SUPERSEDED'; error: string | null; code: number | null; latency: number | null; delayMs: number };
 
 const lanes = new Map<string, Lane>();
+
+// A lane stuck at the concurrency limit is the visible sign of a slow tenant endpoint.
+gauge('pulsepay_webhook_inflight', 'Webhook requests in flight per tenant lane', ['tenant'], (g) => {
+  for (const l of lanes.values()) g.set({ tenant: l.tenantId }, l.inflight);
+});
 
 // ---- batched status writer: one UPDATE per ~200ms instead of one per delivery ----
 let pending: Outcome[] = [];
@@ -82,7 +89,8 @@ async function claim(tenantId: string, limit: number): Promise<Claimed[]> {
       SET next_attempt_at = now() + make_interval(secs => ${CLAIM_LEASE_MS}::float / 1000), attempts = e.attempts + 1
     FROM due WHERE e.id = due.id
     RETURNING e.id, e.payout_id, e.event_type, e.state_version, e.payload, e.attempts, e.created_at,
-      (SELECT p.state_version FROM payouts p WHERE p.id = e.payout_id) AS current_version`);
+      (SELECT p.state_version FROM payouts p WHERE p.id = e.payout_id) AS current_version,
+      (SELECT b.trace_id FROM payouts p JOIN payout_batches b ON b.id = p.batch_id WHERE p.id = e.payout_id) AS trace_id`);
   return claimed.sort((a, b) => a.id - b.id); // UPDATE ... RETURNING has no guaranteed order; send oldest first
 }
 
@@ -110,6 +118,8 @@ async function deliver(lane: Lane, e: Claimed): Promise<Outcome> {
         'x-pulsepay-event-id': `evt_${e.id}`,
         'x-pulsepay-signature': signPayload(lane.secret, body),
         'x-pulsepay-state-version': String(e.state_version),
+        // Continue the upload's trace, so the tenant can tie this webhook back to their batch request.
+        ...(e.trace_id ? { traceparent: traceparent(e.trace_id) } : {}),
       },
     });
     code = res.statusCode;
@@ -119,6 +129,7 @@ async function deliver(lane: Lane, e: Claimed): Promise<Outcome> {
     error = err?.code ?? err?.message ?? 'request failed'; // timeouts, refused connections, DNS errors
   }
   const latency = Math.round(performance.now() - t0);
+  webhookDuration.observe({ tenant: lane.tenantId }, latency / 1000);
   // Last 200 latencies per tenant, for the dashboard's p50/p95. Fire-and-forget: metrics must never block delivery.
   redis.pipeline()
     .lpush(latencyKey(lane.tenantId), JSON.stringify({ ms: latency, ok: !error, code, at: Date.now(), event: e.id }))
@@ -152,7 +163,12 @@ async function pump(lane: Lane) {
     for (const e of events) {
       lane.inflight++;
       deliver(lane, e)
-        .then((o) => { pending.push(o); if (pending.length >= 500) void flush(); })
+        .then((o) => {
+          webhookDeliveries.inc({ tenant: lane.tenantId, outcome: o.status === 'PENDING' ? 'retry' : o.status.toLowerCase() });
+          if (o.status === 'DEAD') logger.warn({ tenant: lane.tenantId, event: e.id, trace_id: e.trace_id ?? undefined, error: o.error }, 'webhook dead-lettered');
+          pending.push(o);
+          if (pending.length >= 500) void flush();
+        })
         .catch((err) => logger.error({ err, event: e.id }, 'deliver crashed'))
         .finally(() => { lane.inflight--; lane.wake?.(); });
     }

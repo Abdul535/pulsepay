@@ -1,0 +1,12 @@
+# Grafana talks to Prometheus inside the compose network. The fixed uid is what the dashboard JSON refers to.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s   # matches the scrape interval, so $__rate_interval never drops below 4 scrapes

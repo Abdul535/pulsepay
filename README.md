@@ -8,6 +8,10 @@ docker compose up --build
 
 - Dashboard: http://localhost:8080
 - API: http://localhost:8080/api (only one host port is published, to avoid clashes; set `WEB_PORT` to change it)
+- Grafana: http://127.0.0.1:3001 (the PulsePay metrics dashboard, ready to view without a login; `admin`/`admin` to edit)
+- Prometheus: http://127.0.0.1:9090 (raw metrics and alert rules)
+
+Grafana and Prometheus are bound to loopback only, because they have no real auth and the metrics carry per-tenant labels. Set `GRAFANA_PORT` / `PROM_PORT` to change the ports.
 
 Design notes: [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -30,6 +34,31 @@ docker kill pulsepay-worker-1 && docker start pulsepay-worker-1
 ```
 
 Unit tests: `cd backend && npm ci && npm test`.
+
+## Verification suite
+
+`node loadtest/suite.mjs` runs k6 load with invariant checks, SIGKILLs the worker mid-ingest and mid-settlement, runs a slow-vs-healthy tenant webhook burst, and checks Prometheus. It exits non-zero if anything is off. Details, and how to run it on a throwaway stack: [loadtest/README.md](loadtest/README.md).
+
+## Observability
+
+- **Logs:** pino JSON, one object per line, with `service` on every line.
+- **Trace ids:** every API request gets a W3C trace id (taken from an incoming `traceparent` or newly made), returned as `X-Trace-Id`. A batch upload stores it on the batch. The worker logs it on every run, including resumes after a crash, and the dispatcher sends it as `traceparent` on that batch's webhooks. `docker compose logs api worker | grep <trace_id>` shows the whole story of one upload.
+- **Metrics:** each service exposes `/metrics` inside the compose network (api `:3000`, worker and dispatcher `:9464`, mock-receiver `:4000`). nginx does not forward it publicly. Useful series:
+
+| Metric | Tells you |
+|---|---|
+| `pulsepay_system_balance_drift_cents`, `pulsepay_negative_balance_accounts` | The money invariants. They must stay 0, and critical alerts fire if not. |
+| `pulsepay_http_request_duration_seconds{route,status}` | API latency and errors per route pattern |
+| `pulsepay_transfers_total{status,replayed}` | Transfer outcomes and idempotent replays |
+| `pulsepay_analytics_requests_total{source}` | Which cache layer answered (hit / stale / coalesced / miss) |
+| `pulsepay_batch_rows_total`, `pulsepay_payouts_total`, `pulsepay_batch_unit_duration_seconds` | Ingest and settlement throughput, and per-transaction time |
+| `pulsepay_batch_runs_total{result}` | started / resumed / completed / retry: crash recovery made visible |
+| `pulsepay_webhook_delivery_duration_seconds{tenant}`, `pulsepay_webhook_deliveries_total{tenant,outcome}`, `pulsepay_webhook_inflight{tenant}` | Per-tenant delivery latency, retries and dead letters, and lane saturation (bulkheads made visible) |
+| `pulsepay_db_pool_connections{state}` | Pool pressure. `waiting > 0` means requests queue for one of the 25 connections. |
+
+**Grafana dashboard** ([ops/grafana/dashboards/pulsepay.json](ops/grafana/dashboards/pulsepay.json), provisioned on startup). The top row holds green/red tiles for money drift, negative balances, services up, firing alerts, dead webhooks and batch resumes. Below that are panels for batch throughput, per-tenant webhook latency and lane saturation (filter with the Tenant dropdown), API traffic, latency and errors, transfer outcomes, analytics cache layers, Postgres pool pressure, and memory/CPU/event-loop lag against the container limits. Press the stress buttons in the dashboard (or run the suite) and watch it move. To change the dashboard, edit the JSON: the provisioned copy can't be saved from the UI.
+
+Example query, healthy vs slow tenant p95: `histogram_quantile(0.95, sum by (tenant, le) (rate(pulsepay_webhook_delivery_duration_seconds_bucket[1m])))`. Alert rules live in [ops/prometheus/alerts.yml](ops/prometheus/alerts.yml).
 
 ## Demo credentials (seeded)
 
@@ -84,6 +113,10 @@ backend/
   src/schema.ts      Drizzle table definitions (SQL migrations stay the source of truth)
   src/bench/         raw pg vs Drizzle benchmark (docs/benchmark.md)
   src/verify/        invariant checker (raw pg on purpose)
+  src/metrics.ts     Prometheus registry and metric definitions
 frontend/            React dashboard
 scripts/             CSV generator
+loadtest/            verification suite (suite.mjs) + k6 scenarios
+ops/prometheus/      scrape config + alert rules
+ops/grafana/         datasource + dashboard provisioning
 ```

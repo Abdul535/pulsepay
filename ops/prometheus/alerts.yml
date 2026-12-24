@@ -1,0 +1,68 @@
+# Alerts on the properties the assignment cares about. Open http://127.0.0.1:9090/alerts
+# to see their state. There's no Alertmanager in the demo, so they show in the UI but don't page anyone.
+groups:
+  - name: money
+    rules:
+      # The two money invariants. Either one firing means a real bug, so they fire at once (no "for").
+      - alert: MoneyNotConserved
+        expr: pulsepay_system_balance_drift_cents != 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Total balance differs from the genesis total by {{ $value }} cents"
+          runbook: "docker compose exec api node dist/verify/main.js"
+      - alert: NegativeBalance
+        expr: pulsepay_negative_balance_accounts > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} account(s) have a negative balance"
+
+  - name: webhooks
+    rules:
+      - alert: WebhooksDeadLettered
+        expr: sum by (tenant) (increase(pulsepay_webhook_deliveries_total{outcome="dead"}[5m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.tenant }}: webhooks gave up after all retries; replay them from the Webhooks tab"
+      # A lane pinned at its in-flight limit means that tenant's endpoint is slow. Other tenants should be
+      # unaffected (separate lanes); the healthy-tenant p95 below is how you'd confirm it.
+      - alert: WebhookLaneSaturated
+        expr: pulsepay_webhook_inflight >= 16
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.tenant }}: webhook lane full for 1m (slow or hanging endpoint)"
+      - alert: WebhookLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (tenant, le) (rate(pulsepay_webhook_delivery_duration_seconds_bucket[1m]))) > 2
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.tenant }}: webhook p95 is {{ $value | humanizeDuration }}"
+
+  - name: platform
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} is not answering /metrics (crashed, or being restarted)"
+      # max_connections=25 is shared by every container, so the pools are small; waiting > 0 means requests queue.
+      - alert: DbPoolSaturated
+        expr: pulsepay_db_pool_connections{state="waiting"} > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }}: requests waiting for a Postgres connection"
+      - alert: ApiServerErrors
+        expr: sum(rate(pulsepay_http_request_duration_seconds_count{status=~"5.."}[1m])) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "API is returning 5xx responses"
+      # One resume is normal after a crash. Many mean the worker keeps dying on the same batch.
+      - alert: BatchCrashLoop
+        expr: sum(increase(pulsepay_batch_runs_total{result=~"resumed|retry"}[10m])) > 5
+        labels: { severity: warning }
+        annotations:
+          summary: "Batches resumed {{ $value }} times in 10m; check worker logs for the batch's trace_id"

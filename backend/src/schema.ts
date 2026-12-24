@@ -140,6 +140,8 @@ export const payoutBatches = pgTable('payout_batches', {
   startedAt: tz('started_at'),
   ingestedAt: tz('ingested_at'),
   completedAt: tz('completed_at'),
+  // Trace id of the upload request (migration 004). Worker logs and outgoing webhooks carry it.
+  traceId: text('trace_id'),
 });
 
 /**
