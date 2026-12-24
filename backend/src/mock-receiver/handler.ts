@@ -53,7 +53,13 @@ export function registerMockReceiver(app: FastifyInstance) {
       const { tenantId } = req.params;
       const body = req.body as string;
       const secret = await secretFor(tenantId);
-      if (!secret || !verifySignature(secret, body, req.headers['x-pulsepay-signature'] as string)) {
+      // This route is public and unauthenticated, so an unknown tenant id must not become a label value or a
+      // Redis key: a flood of made-up ids would otherwise grow both without bound.
+      if (!secret) {
+        received.inc({ tenant: 'unknown', result: 'invalid_signature' });
+        return reply.code(401).send({ error: 'invalid signature' });
+      }
+      if (!verifySignature(secret, body, req.headers['x-pulsepay-signature'] as string)) {
         record(tenantId, 'invalid_signature');
         return reply.code(401).send({ error: 'invalid signature' });
       }

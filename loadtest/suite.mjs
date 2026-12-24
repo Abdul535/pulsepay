@@ -250,13 +250,15 @@ const STEPS = {
   },
 
   async metrics() {
-    // A just-restarted worker shows up again within a scrape or two.
-    const up = await waitFor('all targets up', async () => {
-      const r = await promQuery('up{job="pulsepay"}');
-      return r.length >= 4 && r.every((x) => x.value[1] === '1') ? r : null;
-    }, { timeoutMs: 30_000, everyMs: 1000 }).catch(async () => promQuery('up{job="pulsepay"}'));
-    expect('Prometheus scrapes api, worker, dispatcher and mock-receiver', up.length >= 4 && up.every((x) => x.value[1] === '1'),
-      up.map((x) => `${x.metric.service ?? x.metric.instance}=${x.value[1]}`).join(' '));
+    // Ask Prometheus for its live target list rather than querying `up`: after a restart or a config change,
+    // `up` keeps returning removed targets for up to 5 minutes. A just-restarted worker is back within a scrape or two.
+    const targets = async () => (await (await fetch(`${PROM}/api/v1/targets?state=active`)).json()).data.activeTargets
+      .filter((t) => t.labels.job === 'pulsepay');
+    const allUp = (ts) => ts.length >= 4 && ts.every((t) => t.health === 'up');
+    const up = await waitFor('all targets up', async () => { const ts = await targets(); return allUp(ts) ? ts : null; },
+      { timeoutMs: 30_000, everyMs: 1000 }).catch(targets);
+    expect('Prometheus scrapes api, worker, dispatcher and mock-receiver', allUp(up),
+      up.map((t) => `${t.labels.instance}=${t.health}`).join(' '));
     const drift = await promQuery('pulsepay_system_balance_drift_cents');
     const neg = await promQuery('pulsepay_negative_balance_accounts');
     expect('metric: system balance drift is 0', drift.length > 0 && drift.every((x) => x.value[1] === '0'), drift.map((x) => x.value[1]).join(','));

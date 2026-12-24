@@ -6,8 +6,8 @@ global:
 rule_files: [alerts.yml]
 
 scrape_configs:
-  # The api serves /metrics on its own port. The worker and dispatcher have no HTTP server, so they run a
-  # bare one on 9464 (src/metrics.ts). Each process labels its series with service="<name>".
+  # Every service serves /metrics on a separate port, 9464 (src/metrics.ts), never on its public port.
+  # Each process labels its series with service="<name>".
   - job_name: pulsepay
     static_configs:
-      - targets: ["api:3000", "worker:9464", "dispatcher:9464", "mock-receiver:4000"]
+      - targets: ["api:9464", "worker:9464", "dispatcher:9464", "mock-receiver:9464"]

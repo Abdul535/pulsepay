@@ -61,7 +61,7 @@ export function gauge(name: string, help: string, labelNames: string[], collect:
 }
 
 /**
- * For processes without an HTTP server (worker, dispatcher): a bare /metrics endpoint on METRICS_PORT.
+ * A bare /metrics endpoint on METRICS_PORT, separate from any public HTTP port (every service uses it).
  * It's only reachable inside the compose network; Prometheus scrapes it there.
  */
 export function startMetricsServer(port = Number(process.env.METRICS_PORT ?? 9464)) {

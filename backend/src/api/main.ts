@@ -12,7 +12,7 @@ import { registerStress } from './stress';
 import { registerMockReceiver } from '../mock-receiver/handler';
 import { IdempotencyConflictError } from '../lib/idempotency';
 import { newTraceId, traceIdFrom } from '../lib/trace';
-import { gauge, httpDuration, registry } from '../metrics';
+import { gauge, httpDuration, startMetricsServer } from '../metrics';
 import { systemBalance } from '../domain/balance';
 
 // JSON bodies are capped at 1MB. CSVs come in through multipart, which has its own 200MB limit below.
@@ -29,7 +29,6 @@ app.addHook('onRequest', async (req, reply) => { reply.header('x-trace-id', req.
 // Latency per route pattern. Unmatched URLs share one label so random paths can't grow the series count.
 app.addHook('onResponse', async (req, reply) => {
   const route = req.routeOptions.url ?? 'unmatched';
-  if (route === '/metrics') return;
   httpDuration.observe({ method: req.method, route, status: String(reply.statusCode) }, reply.elapsedTime / 1000);
 });
 
@@ -59,8 +58,9 @@ app.get('/healthz', async () => {
   return { ok: true };
 });
 
-// Prometheus scrapes this inside the compose network. nginx doesn't forward it, so it isn't public.
-app.get('/metrics', async (_req, reply) => reply.type(registry.contentType).send(await registry.metrics()));
+// Metrics live on their own port (METRICS_PORT, 9464), never on the public API port, so no proxy rule
+// has to hide them. Prometheus scrapes that port inside the compose network.
+startMetricsServer();
 
 // The money invariant as a metric: total balance minus genesis must stay 0, and no balance may be
 // negative. One cheap SUM per scrape; ops/prometheus/alerts.yml pages if either is ever non-zero.

@@ -43,7 +43,7 @@ Unit tests: `cd backend && npm ci && npm test`.
 
 - **Logs:** pino JSON, one object per line, with `service` on every line.
 - **Trace ids:** every API request gets a W3C trace id (taken from an incoming `traceparent` or newly made), returned as `X-Trace-Id`. A batch upload stores it on the batch. The worker logs it on every run, including resumes after a crash, and the dispatcher sends it as `traceparent` on that batch's webhooks. `docker compose logs api worker | grep <trace_id>` shows the whole story of one upload.
-- **Metrics:** each service exposes `/metrics` inside the compose network (api `:3000`, worker and dispatcher `:9464`, mock-receiver `:4000`). nginx does not forward it publicly. Useful series:
+- **Metrics:** each service exposes `/metrics` on a separate internal port, `:9464`, never on its public port, and Prometheus scrapes it inside the compose network. Useful series:
 
 | Metric | Tells you |
 |---|---|
